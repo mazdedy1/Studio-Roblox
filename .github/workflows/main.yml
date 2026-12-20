@@ -1,0 +1,374 @@
+# MobileStudio Mod - bongkar / patch / build ulang APK lewat GitHub Actions.
+#
+# Cara pakai (cukup dari browser HP):
+#   1. Upload APK asli ke repo ini (mobilestudio_ver1-1.apk, root atau folder apk/).
+#   2. Tab Actions > "MobileStudio Mod" > Run workflow > mode = decompile.
+#      Hasilnya artifact "decompiled" (zip) - unduh lalu kirim ke Claude untuk dibaca.
+#   3. Claude membuat file patches/NN_nama.py. Setelah ditambahkan ke repo, jalankan
+#      workflow lagi dengan mode = build. APK jadi ada di halaman Releases.
+name: MobileStudio Mod
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "decompile = ekspor kode untuk dibaca | build = bangun APK hasil patch"
+        type: choice
+        options:
+          - decompile
+          - build
+        default: decompile
+      apk_path:
+        description: "Lokasi APK asli di repo"
+        default: "mobilestudio_ver1-1.apk"
+      release_mode:
+        description: "Mode build: matikan debuggable"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  INPUT_APK: ${{ inputs.apk_path }}
+  JAVA_TOOL_OPTIONS: "-Xmx5g"
+
+jobs:
+  decompile:
+    if: ${{ inputs.mode == 'decompile' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Siapkan apktool dan jadx
+        run: |
+          gh release download --repo iBotPeaches/Apktool --pattern 'apktool_*.jar' --output "$RUNNER_TEMP/apktool.jar" --clobber
+          gh release download --repo skylot/jadx --pattern 'jadx-[0-9]*.zip' --output "$RUNNER_TEMP/jadx.zip" --clobber
+          unzip -q "$RUNNER_TEMP/jadx.zip" -d "$RUNNER_TEMP/jadx"
+          chmod +x "$RUNNER_TEMP/jadx/bin/jadx"
+
+      - name: Cari APK
+        run: |
+          APK="$INPUT_APK"
+          if [ ! -f "$APK" ]; then APK="$(ls apk/*.apk ./*.apk 2>/dev/null | head -n1 || true)"; fi
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::error::APK tidak ditemukan. Upload APK ke repo (root atau folder apk/)."
+            exit 1
+          fi
+          echo "APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Bongkar smali (apktool)
+        run: java -jar "$RUNNER_TEMP/apktool.jar" d -r -f --api 24 "$APK" -o "$RUNNER_TEMP/decoded"
+
+      - name: Dekompilasi Java (jadx)
+        run: |
+          "$RUNNER_TEMP/jadx/bin/jadx" --no-res -j 2 -d "$RUNNER_TEMP/jadx_out" "$APK" || echo "jadx selesai dengan peringatan"
+
+      - name: Kumpulkan kode aplikasi
+        run: |
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT/java" "$OUT/smali"
+          cp -r "$RUNNER_TEMP/jadx_out/sources/com/exampletest/mobilestudiotest" "$OUT/java/" || echo "tidak ada output java"
+          cd "$RUNNER_TEMP/decoded"
+          find smali* -path '*/com/exampletest/mobilestudiotest/*' -name '*.smali' -print0 | xargs -0 -r cp --parents -t "$OUT/smali/"
+          echo "java: $(find "$OUT/java" -name '*.java' | wc -l) file, smali: $(find "$OUT/smali" -name '*.smali' | wc -l) file"
+          du -sh "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: decompiled
+          path: ${{ runner.temp }}/out
+          retention-days: 7
+
+  build:
+    if: ${{ inputs.mode == 'build' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Siapkan apktool
+        run: gh release download --repo iBotPeaches/Apktool --pattern 'apktool_*.jar' --output "$RUNNER_TEMP/apktool.jar" --clobber
+
+      - name: Cari APK
+        run: |
+          APK="$INPUT_APK"
+          if [ ! -f "$APK" ]; then APK="$(ls apk/*.apk ./*.apk 2>/dev/null | head -n1 || true)"; fi
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "::error::APK tidak ditemukan. Upload APK ke repo (root atau folder apk/)."
+            exit 1
+          fi
+          echo "APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Tulis skrip bantu
+        run: |
+          mkdir -p scripts
+          cat > scripts/patch_manifest.py <<'PY'
+          #!/usr/bin/env python3
+          """Matikan android:debuggable di AndroidManifest.xml (AXML biner atau XML teks)."""
+          import re
+          import struct
+          import sys
+
+
+          def read_pool(d, pos):
+              scount, _sc, flags, sstart, _st = struct.unpack_from('<5I', d, pos + 8)
+              utf8 = bool(flags & 0x100)
+              offs = struct.unpack_from('<%dI' % scount, d, pos + 28)
+              base = pos + sstart
+              out = []
+              for o in offs:
+                  p = base + o
+                  if utf8:
+                      n = d[p]
+                      p += 1
+                      if n & 0x80:
+                          p += 1
+                      bl = d[p]
+                      p += 1
+                      if bl & 0x80:
+                          bl = ((bl & 0x7F) << 8) | d[p]
+                          p += 1
+                      out.append(bytes(d[p:p + bl]).decode('utf-8', 'replace'))
+                  else:
+                      n = struct.unpack_from('<H', d, p)[0]
+                      p += 2
+                      if n & 0x8000:
+                          n = ((n & 0x7FFF) << 16) | struct.unpack_from('<H', d, p)[0]
+                          p += 2
+                      out.append(bytes(d[p:p + n * 2]).decode('utf-16le', 'replace'))
+              return out
+
+
+          def patch_binary(d):
+              strings = None
+              changed = 0
+              pos = struct.unpack_from('<H', d, 2)[0]
+              while pos < len(d):
+                  ctype, _hsize, csize = struct.unpack_from('<HHI', d, pos)
+                  if csize == 0:
+                      break
+                  if ctype == 0x0001 and strings is None:
+                      strings = read_pool(d, pos)
+                  elif ctype == 0x0102 and strings:
+                      name = struct.unpack_from('<I', d, pos + 20)[0]
+                      if name < len(strings) and strings[name] == 'application':
+                          astart, asize, acount = struct.unpack_from('<3H', d, pos + 24)
+                          base = pos + 16 + astart
+                          for i in range(acount):
+                              a = base + i * asize
+                              an = struct.unpack_from('<I', d, a + 4)[0]
+                              if an < len(strings) and strings[an] == 'debuggable':
+                                  if d[a + 15] == 0x12 and struct.unpack_from('<I', d, a + 16)[0] != 0:
+                                      struct.pack_into('<I', d, a + 16, 0)
+                                      changed += 1
+                  pos += csize
+              return changed
+
+
+          def main():
+              path = sys.argv[1]
+              raw = open(path, 'rb').read()
+              if raw[:5] == b'<?xml':
+                  text = raw.decode('utf-8')
+                  new, n = re.subn(r'android:debuggable="true"', 'android:debuggable="false"', text)
+                  open(path, 'w', encoding='utf-8').write(new)
+                  print('manifest teks: debuggable diubah %dx' % n)
+                  return
+              d = bytearray(raw)
+              n = patch_binary(d)
+              open(path, 'wb').write(d)
+              print('manifest biner: debuggable diubah %dx' % n)
+
+
+          if __name__ == '__main__':
+              main()
+          PY
+          cat > scripts/apply_patches.py <<'PY'
+          #!/usr/bin/env python3
+          """Jalankan semua patches/*.py (kecuali yang berawalan _) pada hasil bongkar apktool."""
+          import importlib.util
+          import pathlib
+          import re
+          import sys
+          import traceback
+
+
+          class Ctx:
+              def __init__(self, decoded):
+                  self.decoded = pathlib.Path(decoded)
+                  self.roots = sorted(self.decoded.glob('smali*'))
+
+              def find(self, cls):
+                  """cls: 'com/exampletest/mobilestudiotest/core/Studio' atau 'Lcom/.../Studio;'"""
+                  if cls.startswith('L') and cls.endswith(';'):
+                      cls = cls[1:-1]
+                  rel = cls.replace('.', '/') + '.smali'
+                  for r in self.roots:
+                      p = r / rel
+                      if p.exists():
+                          return p
+                  raise FileNotFoundError('kelas tidak ditemukan: ' + cls)
+
+              def read(self, p):
+                  return pathlib.Path(p).read_text(encoding='utf-8')
+
+              def write(self, p, text):
+                  pathlib.Path(p).write_text(text, encoding='utf-8')
+
+              def replace(self, p, old, new, count=1):
+                  t = self.read(p)
+                  n = t.count(old)
+                  if n != count:
+                      raise RuntimeError('%s: teks ditemukan %dx, diharapkan %dx:\n%s' % (pathlib.Path(p).name, n, count, old))
+                  self.write(p, t.replace(old, new))
+
+              def regex(self, p, pattern, repl, count=1, flags=re.M):
+                  t = self.read(p)
+                  new, n = re.subn(pattern, repl, t, flags=flags)
+                  if n != count:
+                      raise RuntimeError('%s: pola cocok %dx, diharapkan %dx: %s' % (pathlib.Path(p).name, n, count, pattern))
+                  self.write(p, new)
+
+
+          def main():
+              ctx = Ctx(sys.argv[1])
+              files = [f for f in sorted(pathlib.Path('patches').glob('*.py')) if not f.name.startswith('_')]
+              if not files:
+                  print('Tidak ada patch aktif (folder patches/ kosong) - APK hanya di-resign.')
+                  return
+              for f in files:
+                  print('== patch:', f.name)
+                  try:
+                      spec = importlib.util.spec_from_file_location(f.stem, f)
+                      mod = importlib.util.module_from_spec(spec)
+                      spec.loader.exec_module(mod)
+                      mod.apply(ctx)
+                  except Exception:
+                      traceback.print_exc()
+                      print('::error::Patch gagal: ' + f.name)
+                      sys.exit(1)
+                  print('   OK')
+
+
+          if __name__ == '__main__':
+              main()
+          PY
+          cat > scripts/inject.py <<'PY'
+          #!/usr/bin/env python3
+          """inject.py ASLI.apk BUILT.apk MANIFEST OUT.apk
+          Salin APK asli apa adanya, tetapi ganti classes*.dex (dari hasil apktool) dan AndroidManifest.xml."""
+          import re
+          import sys
+          import zipfile
+
+          orig, built, manifest, out = sys.argv[1:5]
+          dex_re = re.compile(r'^classes\d*\.dex$')
+          sig_re = re.compile(r'^META-INF/(.*\.(SF|RSA|DSA|EC)|MANIFEST\.MF)$')
+
+          with zipfile.ZipFile(orig) as zo, zipfile.ZipFile(built) as zb, zipfile.ZipFile(out, 'w') as zout:
+              new_dex = {n: zb.read(n) for n in zb.namelist() if dex_re.match(n)}
+              if not new_dex:
+                  sys.exit('Tidak ada classes*.dex di hasil build')
+              new_manifest = open(manifest, 'rb').read()
+              written = set()
+              for info in zo.infolist():
+                  name = info.filename
+                  if sig_re.match(name):
+                      continue
+                  if dex_re.match(name):
+                      if name not in new_dex:
+                          continue
+                      data = new_dex[name]
+                  elif name == 'AndroidManifest.xml':
+                      data = new_manifest
+                  else:
+                      data = zo.read(name)
+                  zi = zipfile.ZipInfo(name, info.date_time)
+                  zi.compress_type = info.compress_type
+                  zi.external_attr = info.external_attr
+                  zout.writestr(zi, data)
+                  written.add(name)
+              for name, data in new_dex.items():
+                  if name not in written:
+                      zi = zipfile.ZipInfo(name, (1981, 1, 1, 1, 1, 1))
+                      zi.compress_type = zipfile.ZIP_DEFLATED
+                      zout.writestr(zi, data)
+              arsc = zout.getinfo('resources.arsc')
+              if arsc.compress_type != zipfile.ZIP_STORED:
+                  sys.exit('resources.arsc tidak disimpan STORED - APK tidak akan terpasang di Android 11+')
+          print('inject OK: %d dex, manifest %d byte' % (len(new_dex), len(new_manifest)))
+          PY
+
+      - name: Bongkar (smali saja, resource dibiarkan utuh)
+        run: |
+          mkdir -p work out
+          java -jar "$RUNNER_TEMP/apktool.jar" d -r -f --api 24 "$APK" -o work/decoded
+
+      - name: Matikan debuggable
+        if: ${{ inputs.release_mode }}
+        run: python3 scripts/patch_manifest.py work/decoded/AndroidManifest.xml
+
+      - name: Terapkan patch
+        run: python3 scripts/apply_patches.py work/decoded
+
+      - name: Bangun ulang dex
+        run: |
+          java -jar "$RUNNER_TEMP/apktool.jar" b work/decoded --api 24 -o work/built.apk
+          test -f work/built.apk
+
+      - name: Gabung ke APK asli
+        run: python3 scripts/inject.py "$APK" work/built.apk work/decoded/AndroidManifest.xml work/injected.apk
+
+      - name: Siapkan keystore
+        run: |
+          mkdir -p signing
+          if [ ! -f signing/mod.jks ]; then
+            keytool -genkeypair -keystore signing/mod.jks -storepass android123 -keypass android123 \
+              -alias mod -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=MobileStudio Mod"
+            echo "NEW_KEY=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Simpan keystore ke repo (supaya update bisa menimpa build lama)
+        if: ${{ env.NEW_KEY == '1' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add signing/mod.jks
+          git commit -m "Tambah keystore penandatangan"
+          git push origin "HEAD:${{ github.ref_name }}"
+
+      - name: Zipalign dan tanda tangan
+        run: |
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)"
+          "$BT/zipalign" -f -p 4 work/injected.apk work/aligned.apk
+          "$BT/apksigner" sign --ks signing/mod.jks --ks-pass pass:android123 --key-pass pass:android123 \
+            --ks-key-alias mod --out out/MobileStudio-mod.apk work/aligned.apk
+          "$BT/apksigner" verify -v out/MobileStudio-mod.apk | head -n 8
+          sha256sum out/MobileStudio-mod.apk | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -l out/MobileStudio-mod.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MobileStudio-mod
+          path: out/MobileStudio-mod.apk
+          retention-days: 14
+
+      - name: Buat Release (unduh APK langsung dari HP)
+        run: |
+          gh release create "build-${{ github.run_number }}" out/MobileStudio-mod.apk \
+            --title "Build #${{ github.run_number }}" \
+            --notes "MobileStudio v1.1 hasil patch. Copot instalasi versi asli dulu jika tanda tangan berbeda." \
+            --prerelease
