@@ -49,7 +49,7 @@ jobs:
 
       - name: Siapkan apktool dan jadx
         run: |
-          gh release download --repo iBotPeaches/Apktool --pattern 'apktool_*.jar' --output "$RUNNER_TEMP/apktool.jar" --clobber
+          gh release download v2.10.0 --repo iBotPeaches/Apktool --pattern 'apktool_*.jar' --output "$RUNNER_TEMP/apktool.jar" --clobber
           gh release download --repo skylot/jadx --pattern 'jadx-[0-9]*.zip' --output "$RUNNER_TEMP/jadx.zip" --clobber
           unzip -q "$RUNNER_TEMP/jadx.zip" -d "$RUNNER_TEMP/jadx"
           chmod +x "$RUNNER_TEMP/jadx/bin/jadx"
@@ -100,7 +100,7 @@ jobs:
           java-version: "17"
 
       - name: Siapkan apktool
-        run: gh release download --repo iBotPeaches/Apktool --pattern 'apktool_*.jar' --output "$RUNNER_TEMP/apktool.jar" --clobber
+        run: gh release download v2.10.0 --repo iBotPeaches/Apktool --pattern 'apktool_*.jar' --output "$RUNNER_TEMP/apktool.jar" --clobber
 
       - name: Cari APK
         run: |
